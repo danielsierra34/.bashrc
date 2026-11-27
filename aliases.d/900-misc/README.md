@@ -9,3 +9,4 @@ Alias generales que no encajan en los módulos anteriores.
 - bitnami_phpini: abre el archivo PHP php.ini en nano.
 - errorlog / clear-errorlog: muestra o limpia el log de Apache Bitnami.
 - bashrc: vuelve a cargar ~/.bashrc.
+- bashrc_listar: muestra los nombres de las llaves SSH encontradas en ~/.ssh.
