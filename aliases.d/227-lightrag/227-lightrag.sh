@@ -20,6 +20,12 @@ _lightrag_default_port() {
     printf '%s' "${LIGHTRAG_PORT:-9621}"
 }
 
+_lightrag_manifest_path() {
+    local root
+    root="$(_lightrag_resolve_root "${1:-.}")" || return 1
+    printf '%s/metadata/sources.jsonl' "$root"
+}
+
 _lightrag_resolve_root() {
     local target
     target="${1:-.}"
@@ -96,6 +102,9 @@ _lightrag_agents_custom_block() {
 - Prefer `lightrag_query "<question>"` for content questions and `lightrag_open .` for browsing.
 - After adding, editing or importing documents, run `lightrag_refresh .` so the corpus stays current.
 - Keep source material inside `inputs/`; keep knowledge notes inside `notes/`.
+- Keep `metadata/sources.jsonl` versioned so answers can be traced to an
+  ingested source file and its content hash.
+- Use `lightrag_sources .` before answering provenance questions.
 - If retrieval is weak, add more source material or split topics into smaller notes.
 - Codex, Claude and Antigravity should all follow this same LightRAG workspace flow.
 
@@ -139,7 +148,7 @@ _lightrag_setup_project() {
     antigravity_rules_file="$root/.agents/rules/lightrag.md"
     antigravity_workflow_file="$root/.agents/workflows/lightrag.md"
 
-    mkdir -p "$root/inputs" "$root/rag_storage" || return 1
+    mkdir -p "$root/inputs" "$root/rag_storage" "$root/metadata" || return 1
 
     _lightrag_append_line "$root/.gitignore" "rag_storage/" || return 1
     _lightrag_append_line "$root/.gitignore" ".env" || return 1
@@ -161,6 +170,18 @@ LIGHTRAG_PORT=9621
 # EMBEDDING_MODEL=bge-m3:latest
 #
 # Cambia estos valores si usas otro proveedor (OpenAI, Gemini, etc.).
+EOF
+    fi
+
+    if [ ! -f "$root/metadata/README.md" ]; then
+        cat > "$root/metadata/README.md" <<'EOF'
+# Metadata
+
+`sources.jsonl` records the files ingested into `inputs/`.
+
+Each line includes the relative path, file type, byte size, SHA-256 hash,
+source modification time and ingestion time. Keep this file versioned with the
+knowledge base so answers can be traced back to the source material used.
 EOF
     fi
 
@@ -187,13 +208,15 @@ lightrag_status [ruta|.] [port]
 lightrag_open [ruta|.] [port]
 lightrag_ingest [fuente] [ruta|.]
 lightrag_seed [ruta|.] [nombre]
+lightrag_sources [ruta|.]
 lightrag_refresh [ruta|.] [fuente] [port]
 lightrag_run [ruta|.] [fuente] [nombre] [port]
 
 Niveles de comando:
 - lightrag_install
-    Instala LightRAG globalmente con uv tool. La opcion recomendada es
-    `lightrag-hku[api]`, porque incluye el servidor, la WebUI y la API.
+    Instala LightRAG globalmente con uv tool. La opcion recomendada por este
+    modulo es `lightrag-hku[api,offline-llm]`, porque incluye el servidor, la
+    WebUI, la API y proveedores locales.
 - lightrag_workspace [ruta|.] [workspace]
     Prepara una carpeta de curso/documentos como workspace local y escribe
     las instrucciones para Codex, Claude y Antigravity:
@@ -220,8 +243,10 @@ Niveles de comando:
     Abre la WebUI en el navegador.
 - lightrag_ingest [fuente] [ruta|.]
     Copia documentos compatibles desde una carpeta o archivo fuente hacia
-    `inputs/` del workspace. Sirve para cargar apuntes, PDFs y material de
-    estudio sin hacerlo a mano.
+    `inputs/` del workspace y actualiza `metadata/sources.jsonl` con el hash,
+    tamaño, tipo y fecha de cada archivo. Los archivos sin cambios se omiten.
+- lightrag_sources [ruta|.]
+    Muestra el catálogo de fuentes ingeridas y su trazabilidad.
 - lightrag_seed [nombre]
     Crea una plantilla inicial de estudio usando el directorio actual como
     workspace. Agrega `notes/` y archivos base para arrancar un corpus nuevo
@@ -330,8 +355,9 @@ lightrag_update() {
 }
 
 lightrag_uninstall() {
-    local pkg
+    local pkg package_name
     pkg="$(_lightrag_pkg)"
+    package_name="${pkg%%[*}"
 
     if ! command -v uv >/dev/null 2>&1; then
         echo "uv no esta instalado."
@@ -339,7 +365,7 @@ lightrag_uninstall() {
     fi
 
     echo "Desinstalando LightRAG: $pkg"
-    uv tool uninstall lightrag-hku >/dev/null 2>&1 || true
+    uv tool uninstall "$package_name" >/dev/null 2>&1 || true
 }
 
 lightrag_workspace() {
@@ -366,6 +392,7 @@ Workspace preparado para LightRAG.
 
 - `inputs/`: documentos de entrada
 - `rag_storage/`: almacenamiento local del grafo y el indice
+- `metadata/`: catalogo de fuentes y hashes de procedencia
 - `.env`: configuracion local del servidor
 
 ## Flujo sugerido
@@ -473,7 +500,7 @@ lightrag_query() {
         return 1
     fi
 
-    payload="$(python3 - <<'PY'
+    payload="$(LIGHTRAG_QUERY="$question" LIGHTRAG_MODE="$mode" python3 - <<'PY'
 import json
 import os
 print(json.dumps({
@@ -481,7 +508,10 @@ print(json.dumps({
     "mode": os.environ["LIGHTRAG_MODE"],
 }, ensure_ascii=False))
 PY
-)"
+    )" || {
+        echo "No pude construir el payload JSON de la consulta."
+        return 1
+    }
 
     auth_header=()
     if [ -n "${LIGHTRAG_API_KEY:-}" ]; then
@@ -493,7 +523,6 @@ PY
     echo "mode: $mode"
     echo ""
 
-    LIGHTRAG_QUERY="$question" LIGHTRAG_MODE="$mode" \
     curl -sS "${auth_header[@]}" \
         -H "Content-Type: application/json" \
         -d "$payload" \
@@ -514,7 +543,7 @@ lightrag_open() {
 }
 
 lightrag_ingest() {
-    local source target root dest copied
+    local source target root dest
     source="${1:-}"
     target="${2:-.}"
 
@@ -531,51 +560,145 @@ lightrag_ingest() {
         return 1
     fi
 
-    mkdir -p "$dest" || return 1
+    mkdir -p "$dest" "$root/metadata" || return 1
 
     if ! command -v python3 >/dev/null 2>&1; then
         echo "python3 no esta instalado."
         return 1
     fi
 
-    LIGHTRAG_SOURCE="$source" LIGHTRAG_DEST="$dest" python3 <<'PY'
+    LIGHTRAG_SOURCE="$source" LIGHTRAG_DEST="$dest" LIGHTRAG_ROOT="$root" python3 <<'PY'
+import datetime as dt
+import hashlib
+import json
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 src = Path(os.environ["LIGHTRAG_SOURCE"]).expanduser().resolve()
 dest = Path(os.environ["LIGHTRAG_DEST"]).expanduser().resolve()
+root = Path(os.environ["LIGHTRAG_ROOT"]).expanduser().resolve()
+metadata_dir = root / "metadata"
+manifest = metadata_dir / "sources.jsonl"
 allowed = {".md", ".markdown", ".txt", ".rst", ".org", ".pdf", ".docx", ".pptx", ".html", ".htm", ".csv", ".tsv", ".json", ".jsonl", ".xml", ".yaml", ".yml", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
 def is_allowed(path: Path) -> bool:
     return path.suffix.lower() in allowed
 
-copied = 0
-if src.is_file():
-    if is_allowed(src):
-        target = dest / src.name
-        shutil.copy2(src, target)
-        copied = 1
-elif src.is_dir():
-    for path in src.rglob("*"):
-        if not path.is_file():
-            continue
-        if path.name.startswith(".") or any(part.startswith(".") for part in path.relative_to(src).parts):
-            continue
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+def collect_files(path: Path):
+    if path.is_file():
         if not is_allowed(path):
-            continue
-        rel = path.relative_to(src)
-        target = dest / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, target)
-        copied += 1
-else:
-    print(f"La fuente no existe: {src}", file=sys.stderr)
+            print(f"Extension no soportada: {path.suffix or '(sin extension)'}", file=sys.stderr)
+            raise SystemExit(1)
+        yield path, Path(path.name)
+        return
+    if path.is_dir():
+        for item in sorted(path.rglob("*")):
+            if not item.is_file():
+                continue
+            if item.name.startswith(".") or any(part.startswith(".") for part in item.relative_to(path).parts):
+                continue
+            if is_allowed(item):
+                yield item, item.relative_to(path)
+        return
+    print(f"La fuente no existe: {path}", file=sys.stderr)
     raise SystemExit(1)
 
-print(f"Copiados {copied} archivo(s) a {dest}")
+metadata_dir.mkdir(parents=True, exist_ok=True)
+existing = {}
+if manifest.exists():
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if item.get("relative_path"):
+            existing[item["relative_path"]] = item
+
+updated = 0
+unchanged = 0
+ingested_at = dt.datetime.now(dt.timezone.utc).isoformat()
+for item, relative in collect_files(src):
+    target = dest / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    item_hash = sha256(item)
+    relative_path = target.relative_to(root).as_posix()
+    status = "updated"
+    if target.exists() and target.is_file() and sha256(target) == item_hash:
+        status = "unchanged"
+        unchanged += 1
+    else:
+        shutil.copy2(item, target)
+        updated += 1
+
+    stat = item.stat()
+    existing[relative_path] = {
+        "relative_path": relative_path,
+        "source_name": item.name,
+        "type": item.suffix.lower().lstrip(".") or "unknown",
+        "bytes": stat.st_size,
+        "sha256": item_hash,
+        "source_modified_at": dt.datetime.fromtimestamp(stat.st_mtime, dt.timezone.utc).isoformat(),
+        "ingested_at": ingested_at,
+        "status": status,
+    }
+
+manifest_text = "".join(
+    json.dumps(existing[key], ensure_ascii=False, sort_keys=True) + "\n"
+    for key in sorted(existing)
+)
+with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=metadata_dir, delete=False) as handle:
+    handle.write(manifest_text)
+    temp_manifest = Path(handle.name)
+os.replace(temp_manifest, manifest)
+
+print(f"Actualizados {updated} archivo(s), sin cambios {unchanged} en {dest}")
 PY
+}
+
+lightrag_sources() {
+    local target manifest
+    target="${1:-.}"
+    manifest="$(_lightrag_manifest_path "$target")" || return 1
+
+    if [ ! -f "$manifest" ]; then
+        echo "No hay fuentes ingeridas en $(_lightrag_resolve_root "$target")"
+        return 0
+    fi
+
+    printf 'Catálogo de fuentes: %s\n\n' "$manifest"
+    if command -v python3 >/dev/null 2>&1; then
+        LIGHTRAG_MANIFEST="$manifest" python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+
+manifest = Path(os.environ["LIGHTRAG_MANIFEST"])
+for line in manifest.read_text(encoding="utf-8").splitlines():
+    try:
+        item = json.loads(line)
+    except ValueError:
+        continue
+    print(
+        f"{item.get('relative_path', '')}\t"
+        f"{item.get('type', '')}\t"
+        f"{item.get('bytes', 0)} bytes\t"
+        f"{item.get('sha256', '')}\t"
+        f"{item.get('source_modified_at', '')}"
+    )
+PY
+    else
+        cat "$manifest"
+    fi
 }
 
 lightrag_seed() {

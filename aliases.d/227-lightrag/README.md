@@ -15,6 +15,7 @@ instrucciones para Codex, Claude y Antigravity:
 
 - crea `inputs/` para apuntes, PDFs y otros archivos fuente
 - crea `rag_storage/` para el indice y el grafo persistente
+- crea `metadata/sources.jsonl` para mantener la procedencia de cada fuente
 - agrega un `.gitignore` minimo para no versionar el storage local
 - escribe `.env.example` con la configuracion base
 - escribe el bloque de `AGENTS.md` para guiar al agente antes y despues
@@ -37,7 +38,12 @@ Abre la WebUI en el navegador.
 
 ### `lightrag_ingest <fuente> [ruta|.]`
 Copia documentos compatibles desde una carpeta o archivo fuente hacia
-`inputs/` del workspace.
+`inputs/` del workspace y actualiza `metadata/sources.jsonl` con el hash,
+tamaño, tipo y fechas de cada documento. Las fuentes sin cambios se omiten.
+
+### `lightrag_sources [ruta|.]`
+Muestra el catálogo de fuentes ingeridas para rastrear qué documentos forman
+parte del grafo semántico y preparar respuestas con procedencia.
 
 ### `lightrag_seed [nombre]`
 Crea una plantilla inicial de estudio usando el directorio actual como
