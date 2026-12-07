@@ -29,6 +29,7 @@ Coleccion modular de alias y funciones para tu terminal Bash. Cada grupo vive en
 - `aliases.d/410-kraken/`: instalacion y ejecucion de `kraken-node` y Chromedriver.
 - `aliases.d/500-cypress/`: instalacion y ejecucion de suites Cypress (headed/headless).
 - `aliases.d/600-ollama/`: instalacion de Ollama, descarga guiada de modelos y creacion de Modelfiles personalizados.
+- `aliases.d/700-comfyui-local/`: instalacion, diagnostico, descarga de checkpoints y ejecucion local de ComfyUI en WSL.
 - `aliases.d/610-obsidian/`: instalacion y administracion global de Obsidian desde WSL/Linux.
 - `aliases.d/620-quarto/`: instalacion global y renderizado local de documentos y proyectos Quarto.
 - `aliases.d/630-engram/`: memoria persistente global para Codex, Claude y Antigravity.

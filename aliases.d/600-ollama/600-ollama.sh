@@ -4,6 +4,118 @@ ollama_install(){
   curl -fsSL https://ollama.com/install.sh | sh
 }
 
+########################################################################################## CONTINUE + OLLAMA
+# Configura Continue para detectar automáticamente todos los modelos instalados en Ollama.
+# Se usa AUTODETECT porque Continue vuelve a consultar `ollama list` sin duplicar entradas
+# cada vez que se descarga un modelo nuevo.
+continue_configure_ollama () {
+  local config_paths=("$HOME/.continue/config.yaml")
+  local windows_home windows_config
+
+  # Si el terminal es WSL, también prepara la configuración del Continue instalado
+  # en VS Code para Windows, cuando la ruta de usuario está disponible.
+  if command -v cmd.exe >/dev/null 2>&1 && command -v wslpath >/dev/null 2>&1; then
+    windows_home="$(cmd.exe /c echo %USERPROFILE% 2>/dev/null | tr -d '\r')"
+    if [[ -n "$windows_home" ]]; then
+      windows_config="$(wslpath -u "$windows_home" 2>/dev/null)/.continue/config.yaml"
+      [[ "$windows_config" != "${config_paths[0]}" ]] && config_paths+=("$windows_config")
+    fi
+  fi
+
+  local config_path
+  for config_path in "${config_paths[@]}"; do
+    [[ -n "$config_path" ]] || continue
+
+    if [[ -f "$config_path" ]]; then
+      if grep -Eq '^[[:space:]]*models:[[:space:]]*\[\][[:space:]]*$' "$config_path"; then
+        CONTINUE_CONFIG_PATH="$config_path" python3 - <<'PY'
+import os
+import pathlib
+import re
+
+path = pathlib.Path(os.environ["CONTINUE_CONFIG_PATH"])
+text = path.read_text(encoding="utf-8")
+replacement = """models:
+  - name: Ollama (modelos instalados)
+    provider: ollama
+    model: AUTODETECT
+    apiBase: http://127.0.0.1:11434
+    roles:
+      - chat
+      - edit
+      - apply
+      - autocomplete"""
+updated = re.sub(r"(?m)^models:[ \t]*\[\][ \t]*$", replacement, text, count=1)
+if updated != text:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(updated.rstrip() + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+PY
+        echo "✅ Manifiesto vacío de Continue configurado con Ollama AUTODETECT: $config_path"
+      elif grep -Eq '^[[:space:]]*model:[[:space:]]*AUTODETECT[[:space:]]*$' "$config_path"; then
+        echo "✅ Continue ya está configurado con Ollama AUTODETECT: $config_path"
+      else
+        echo "⚠️  No modifiqué el manifiesto existente de Continue: $config_path"
+        echo "   Añade un modelo Ollama con model: AUTODETECT o configúralo desde Continue."
+      fi
+      continue
+    fi
+
+    mkdir -p "$(dirname "$config_path")" || {
+      echo "⚠️  No pude crear la carpeta de Continue: $(dirname "$config_path")"
+      continue
+    }
+
+    cat > "$config_path" <<'EOF'
+name: Ollama local
+version: 0.0.1
+schema: v1
+
+models:
+  - name: Ollama (modelos instalados)
+    provider: ollama
+    model: AUTODETECT
+    apiBase: http://127.0.0.1:11434
+    roles:
+      - chat
+      - edit
+      - apply
+      - autocomplete
+EOF
+    echo "✅ Manifiesto de Continue creado con detección automática: $config_path"
+  done
+
+  return 0
+}
+
+# Instala la extension Continue en la instancia de VS Code disponible desde este entorno.
+# Puede usar `code` (VS Code en WSL/CLI) o `code.exe` (VS Code instalado en Windows).
+continue_install () {
+  local code_cmd=""
+
+  if command -v code >/dev/null 2>&1; then
+    code_cmd="code"
+  elif command -v code.exe >/dev/null 2>&1; then
+    code_cmd="code.exe"
+  else
+    echo "❌ No encuentro 'code' ni 'code.exe' en PATH."
+    echo "   Instala Continue desde VS Code: Ctrl+Shift+X → buscar 'Continue'."
+    return 1
+  fi
+
+  echo "🧩 Instalando la extension Continue en VS Code..."
+  if "$code_cmd" --install-extension Continue.continue; then
+    echo "✅ Continue quedó instalada."
+    continue_configure_ollama
+    echo "ℹ️  Abre Continue en VS Code y selecciona Ollama / Autodetect."
+    echo "ℹ️  Si aún no tienes un modelo: ejecuta 'ollama_modelos'."
+  else
+    echo "❌ No se pudo instalar Continue con $code_cmd."
+    echo "   Alternativa: Ctrl+Shift+X en VS Code → buscar 'Continue' → Instalar."
+    return 1
+  fi
+}
+
 ollama_pull () {
   # Catálogo curado (popular/útil) + descripciones.
   # Puedes ampliar/editar esta lista cuando quieras.
@@ -13,25 +125,52 @@ ollama_pull () {
     return 1
   fi
 
-  # Lista de modelos (nombres tal como se usan en `ollama pull`)
-  local models=(
+  # Catálogo organizado por consumo aproximado. El tamaño real depende de la
+  # etiqueta, cuantización y contexto que use la versión de Ollama.
+  local -a very_light_models=(
     "gemma3:1b"
     "gemma2:2b"
-    "gemma2:9b"
     "llama3.2:1b"
     "llama3.2:3b"
-    "llama3.2:latest"
-    "qwen2.5:7b"
-    "qwen2.5:14b"
-    "mistral:latest"
-    "mixtral:8x7b"
     "phi3:mini"
-    "phi3:medium"
+  )
+  local -a light_models=(
     "codellama:7b"
     "starcoder2:7b"
-    "deepseek-r1:7b"
     "deepseek-coder:6.7b"
+    "mistral:latest"
+    "qwen2.5:7b"
+    "deepseek-r1:7b"
+    "llama3.2:latest"
   )
+  local -a medium_models=(
+    "gemma2:9b"
+    "phi3:medium"
+    "qwen2.5:14b"
+  )
+  local -a heavy_models=(
+    "mixtral:8x7b"
+  )
+  local -a image_models=()
+
+  # Los modelos de generación de imágenes x/* requieren el runtime MLX.
+  # Ollama los documenta actualmente para macOS/Apple Silicon, no para Debian/WSL.
+  if [[ "$(uname -s 2>/dev/null)" == "Darwin" ]] && [[ "$(uname -m 2>/dev/null)" == "arm64" ]]; then
+    image_models=(
+      "x/flux2-klein:4b"
+      "x/flux2-klein:9b"
+      "x/z-image-turbo"
+    )
+  else
+    echo "ℹ️  Modelos de imágenes x/* omitidos: requieren MLX en macOS/Apple Silicon."
+    echo "   En Debian/WSL usa ComfyUI para ejecutar FLUX u otros modelos visuales."
+    echo ""
+    echo "🖼️  Modelos recomendados para infografías (informativos; no descargables aquí con ollama pull):"
+    echo "   - FLUX.2 Klein 4B  (~5.7 GB) — tipografía y layouts; usar ComfyUI."
+    echo "   - FLUX.2 Klein 9B  (~12 GB)  — mayor calidad; licencia no comercial; usar ComfyUI."
+    echo "   - Z-Image Turbo    (6B)      — generación visual; usar ComfyUI."
+    echo
+  fi
 
   # Descripciones (para qué sirve cada uno)
   # Nota: si algún nombre cambia en tu versión de Ollama, simplemente ajustas la key.
@@ -52,35 +191,107 @@ ollama_pull () {
     ["starcoder2:7b"]="Muy bueno para código (especialmente completación y patrones de programación)."
     ["deepseek-r1:7b"]="Fuerte en razonamiento (según variante). Útil para problemas lógicos."
     ["deepseek-coder:6.7b"]="Fuerte para código. Buen competidor para tareas de programación."
+    ["x/flux2-klein:4b"]="🖼️ Infografías y diseños con tipografía; 4B, ~5.7 GB, Apache 2.0. Soporte experimental en Ollama."
+    ["x/flux2-klein:9b"]="🖼️ Infografías y diseños con tipografía; 9B, ~12 GB, licencia no comercial. Soporte experimental en Ollama."
+    ["x/z-image-turbo"]="🖼️ Generación de imágenes de 6B con buen manejo de texto bilingüe. Soporte experimental en Ollama."
+  )
+
+  declare -A sizes=(
+    ["gemma3:1b"]="~0.8 GB"
+    ["gemma2:2b"]="~1.6 GB"
+    ["llama3.2:1b"]="~1.3 GB"
+    ["llama3.2:3b"]="~2.0 GB"
+    ["phi3:mini"]="~2.2 GB"
+    ["codellama:7b"]="~3.8 GB"
+    ["starcoder2:7b"]="~4.0 GB"
+    ["deepseek-coder:6.7b"]="~3.8 GB"
+    ["mistral:latest"]="~4.1 GB"
+    ["qwen2.5:7b"]="~4.7 GB"
+    ["deepseek-r1:7b"]="~4.7 GB"
+    ["llama3.2:latest"]="variable"
+    ["gemma2:9b"]="~5.4 GB"
+    ["phi3:medium"]="~7.9 GB"
+    ["qwen2.5:14b"]="~9.0 GB"
+    ["mixtral:8x7b"]="~26 GB"
+    ["x/flux2-klein:4b"]="~5.7 GB"
+    ["x/flux2-klein:9b"]="~12 GB"
+    ["x/z-image-turbo"]="~6B"
   )
 
   echo "🌐 Catálogo de modelos recomendados para descargar con Ollama"
+  echo "   Agrupado por tamaño aproximado y consumo de recursos"
   echo "   (Selecciona uno y lo instalo con 'ollama pull')"
   echo
 
-  for i in "${!models[@]}"; do
-    local m="${models[$i]}"
-    local d="${desc[$m]:-Modelo popular (sin descripción en catálogo).}"
-    printf "  [%d] %-20s — %s\n" "$((i+1))" "$m" "$d"
+  local -a menu_models=() group_models=()
+  local group_name group_label m d s menu_index=0
+  for group_name in ultraligeros ligeros medios pesados imagen; do
+    group_label=""
+    group_models=()
+    case "$group_name" in
+      ultraligeros)
+        group_label="⚡ ULTRALIGEROS — hasta ~2.5 GB"
+        group_models=("${very_light_models[@]}")
+        ;;
+      ligeros)
+        group_label="🟢 LIGEROS — aproximadamente 3–5 GB"
+        group_models=("${light_models[@]}")
+        ;;
+      medios)
+        group_label="🟡 MEDIOS — aproximadamente 5–10 GB"
+        group_models=("${medium_models[@]}")
+        ;;
+      pesados)
+        group_label="🔴 PESADOS — más de 10 GB"
+        group_models=("${heavy_models[@]}")
+        ;;
+      imagen)
+        group_label="🖼️ GENERACIÓN DE IMÁGENES — requiere MLX/macOS"
+        group_models=("${image_models[@]}")
+        ;;
+    esac
+
+    [[ ${#group_models[@]} -gt 0 ]] || continue
+    echo "$group_label"
+    for m in "${group_models[@]}"; do
+      d="${desc[$m]:-Modelo popular (sin descripción en catálogo).}"
+      s="${sizes[$m]:-variable}"
+      menu_models+=("$m")
+      menu_index=$((menu_index + 1))
+      printf "  [%d] %-20s %-10s — %s\n" "$menu_index" "$m" "$s" "$d"
+    done
+    echo
   done
 
   echo
-  read -rp "👉 Selecciona un modelo para instalar (1-${#models[@]}) o Enter para cancelar: " choice
+  read -rp "👉 Selecciona un modelo para instalar (1-${#menu_models[@]}) o Enter para cancelar: " choice
   if [ -z "${choice:-}" ]; then
     echo "ℹ️  Cancelado."
     return 0
   fi
 
-  if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#models[@]} )); then
+  if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#menu_models[@]} )); then
     echo "❌ Selección inválida."
     return 1
   fi
 
-  local selected="${models[$((choice-1))]}"
+  local selected="${menu_models[$((choice-1))]}"
   echo
   echo "⬇️  Instalando: $selected"
-  ollama pull "$selected"
-  echo "✅ Instalado: $selected"
+  if ollama pull "$selected"; then
+    echo "✅ Instalado: $selected"
+    continue_configure_ollama
+    echo "ℹ️  Continue usa AUTODETECT; recarga su configuración para seleccionar $selected."
+  else
+    echo "❌ No se pudo instalar: $selected"
+    return 1
+  fi
+}
+
+# Nombre descriptivo para abrir el catálogo interactivo desde Bashrc.
+# Se conserva ollama_pull como nombre corto y compatible.
+ollama_modelos () {
+  ollama_pull "$@"
 }
 
 
